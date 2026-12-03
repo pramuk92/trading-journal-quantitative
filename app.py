@@ -9,15 +9,16 @@ from collections import deque
 # Page Configuration
 # ---------------------------------------------------------
 st.set_page_config(
-    page_title="Oanda Trading Performance Dashboard",
+    page_title="FX Trading Performance Dashboard",
     page_icon="📈",
     layout="wide",
 )
 
-st.title("📈 Oanda Trading Performance & Analytics")
+st.title("📈 FX Trading Performance & Analytics")
 st.markdown(
-    "Upload your Oanda transaction history export (`.csv` or `.xlsx`) to analyze "
-    "currency pair performance, cumulative P&L, drawdown, exit types, and holding durations."
+    "Upload your transaction history export (`.csv` or `.xlsx`, formatted for OANDA exports) "
+    "to analyze currency pair performance, cumulative P&L, drawdown, exit types, and holding durations. "
+    "*Independent personal analytics tool — not affiliated with or endorsed by OANDA.*"
 )
 
 # ---------------------------------------------------------
@@ -83,7 +84,7 @@ def load_and_process_data(uploaded_file) -> dict:
         fills[col] = fills[col].fillna(0.0)
 
     # Classify fills into Trade Entries vs. Trade Exits
-    # In Oanda exports, opening fills have DETAILS == 'MARKET_ORDER' (or LIMIT/STOP entry) and PL == 0
+    # Opening fills have DETAILS == 'MARKET_ORDER' (or LIMIT/STOP entry) and PL == 0
     entry_details = {"MARKET_ORDER", "LIMIT_ORDER", "STOP_ORDER", "MARKET_IF_TOUCHED_ORDER"}
     is_entry = fills["DETAILS"].isin(entry_details) & (fills["PL"] == 0)
 
@@ -188,12 +189,12 @@ def format_duration(minutes: float) -> str:
 # File Upload & Sidebar Filters
 # ---------------------------------------------------------
 uploaded_file = st.file_uploader(
-    "Upload Oanda Transaction History (.csv or .xlsx)",
+    "Upload Transaction History (.csv or .xlsx)",
     type=["csv", "xlsx", "xls"],
 )
 
 if uploaded_file is None:
-    st.info("👆 Upload your Oanda transaction history file above to generate the full report.")
+    st.info("👆 Upload your transaction history file above to generate the full report.")
     st.stop()
 
 data = load_and_process_data(uploaded_file)
@@ -591,6 +592,6 @@ csv_export = renamed_log.to_csv(index=False).encode("utf-8")
 st.download_button(
     label="⬇️ Download Processed Trade Log (CSV)",
     data=csv_export,
-    file_name="oanda_processed_trades.csv",
+    file_name="fx_processed_trades.csv",
     mime="text/csv",
 )

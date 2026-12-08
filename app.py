@@ -139,18 +139,21 @@ def load_and_process_data(uploaded_file) -> dict:
     closed_df["HOLD_MINUTES"] = hold_minutes
     closed_df["ROUND_TRIP_SPREAD"] = total_spreads
 
-    # Net P&L including financing, commission, and conversion fee
+    # In OANDA exports, CONVERSION FEE is already included in PL (do not subtract twice).
+    # Only add FINANCING and COMMISSION (which are 0 on standard zero-commission FX accounts).
     closed_df["NET_PL"] = (
         closed_df["PL"]
         + closed_df["FINANCING"]
         + closed_df["COMMISSION"]
-        + closed_df["CONVERSION FEE"]
     )
+    # Pre-conversion P&L (before currency conversion fee was deducted)
+    closed_df["PRE_CONV_PL"] = closed_df["PL"] - closed_df["CONVERSION FEE"]
+
     closed_df["RESULT"] = np.where(
         closed_df["NET_PL"] > 0, "Win", np.where(closed_df["NET_PL"] < 0, "Loss", "Breakeven")
     )
     closed_df["TRADE_NUM"] = np.arange(1, len(closed_df) + 1)
-    closed_df["CUMULATIVE_GROSS_PL"] = closed_df["PL"].cumsum()
+    closed_df["CUMULATIVE_PRE_CONV_PL"] = closed_df["PRE_CONV_PL"].cumsum()
     closed_df["CUMULATIVE_NET_PL"] = closed_df["NET_PL"].cumsum()
     closed_df["EQUITY"] = starting_balance + closed_df["CUMULATIVE_NET_PL"]
 
@@ -241,7 +244,7 @@ if df.empty:
     st.stop()
 
 df["TRADE_NUM"] = np.arange(1, len(df) + 1)
-df["CUMULATIVE_GROSS_PL"] = df["PL"].cumsum()
+df["CUMULATIVE_PRE_CONV_PL"] = df["PRE_CONV_PL"].cumsum()
 df["CUMULATIVE_NET_PL"] = df["NET_PL"].cumsum()
 df["EQUITY"] = starting_balance + df["CUMULATIVE_NET_PL"]
 df["DRAWDOWN"] = df["CUMULATIVE_NET_PL"] - df["CUMULATIVE_NET_PL"].cummax()
@@ -255,8 +258,9 @@ losses = df[df["NET_PL"] < 0]
 
 win_rate = (len(wins) / total_trades) * 100 if total_trades > 0 else 0.0
 net_pl = df["NET_PL"].sum()
-gross_pl = df["PL"].sum()
-total_fees = (df["FINANCING"] + df["COMMISSION"] + df["CONVERSION FEE"]).sum()
+pre_conv_pl = df["PRE_CONV_PL"].sum()
+conv_fee_total = df["CONVERSION FEE"].sum()
+financing_comm_total = (df["FINANCING"] + df["COMMISSION"]).sum()
 est_spread_total = df["ROUND_TRIP_SPREAD"].sum()
 
 gross_profit = wins["NET_PL"].sum()
@@ -271,7 +275,7 @@ avg_hold = df["HOLD_MINUTES"].mean()
 
 st.subheader("Account & Strategy Overview")
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("Net P&L", f"${net_pl:,.2f}", delta=f"Gross: ${gross_pl:,.2f}")
+c1.metric("Net Realized P&L", f"${net_pl:,.2f}", delta=f"Ending Bal: ${starting_balance + net_pl:,.2f}" if starting_balance else None)
 c2.metric("Closed Trades", f"{total_trades}", delta=f"{len(wins)}W / {len(losses)}L")
 c3.metric("Win Rate", f"{win_rate:.1f}%")
 c4.metric("Profit Factor", f"{profit_factor:.2f}" if np.isfinite(profit_factor) else "∞")
@@ -282,7 +286,7 @@ c6.metric("Avg Win", f"${avg_win:,.2f}")
 c7.metric("Avg Loss", f"${avg_loss:,.2f}")
 c8.metric("Expectancy / Trade", f"${expectancy:,.2f}")
 c9.metric("Avg Hold Time", format_duration(avg_hold))
-c10.metric("Fees & Conv. Costs", f"${total_fees:,.2f}", delta=f"Est. Spread: ${est_spread_total:,.2f}", delta_color="off")
+c10.metric("Included Conv. Fees", f"${conv_fee_total:,.2f}", delta=f"Est. Spread: ${est_spread_total:,.2f}", delta_color="off")
 
 if not open_pos_df.empty:
     st.info(f"ℹ️ **Open Positions Detected:** {len(open_pos_df)} position(s) opened in this file have not been closed yet ({', '.join(open_pos_df['INSTRUMENT'].unique())}).")
@@ -354,14 +358,14 @@ pair_stats = (
         Trades=("NET_PL", "count"),
         Wins=("NET_PL", lambda x: (x > 0).sum()),
         Losses=("NET_PL", lambda x: (x < 0).sum()),
-        Gross_PL=("PL", "sum"),
+        Pre_Conv_PL=("PRE_CONV_PL", "sum"),
+        Conv_Fee=("CONVERSION FEE", "sum"),
+        Financing=("FINANCING", "sum"),
         Net_PL=("NET_PL", "sum"),
         Avg_Net_PL=("NET_PL", "mean"),
         Best_Trade=("NET_PL", "max"),
         Worst_Trade=("NET_PL", "min"),
         Total_Units=("UNITS", "sum"),
-        Fees_and_Conv=("CONVERSION FEE", "sum"),
-        Financing=("FINANCING", "sum"),
         Est_Spread=("ROUND_TRIP_SPREAD", "sum"),
         Avg_Hold_Min=("HOLD_MINUTES", "mean"),
     )
@@ -406,27 +410,25 @@ display_pair_cols = [
     "Wins",
     "Losses",
     "Win_Rate_%",
-    "Gross_PL",
     "Net_PL",
     "Avg_Net_PL",
     "Best_Trade",
     "Worst_Trade",
     "Avg_Hold",
     "Est_Spread",
-    "Fees_and_Conv",
+    "Conv_Fee",
 ]
 
 st.dataframe(
     pair_stats[display_pair_cols].style.format(
         {
             "Win_Rate_%": "{:.1f}%",
-            "Gross_PL": "${:,.2f}",
             "Net_PL": "${:,.2f}",
             "Avg_Net_PL": "${:,.2f}",
             "Best_Trade": "${:,.2f}",
             "Worst_Trade": "${:,.2f}",
             "Est_Spread": "${:,.2f}",
-            "Fees_and_Conv": "${:,.2f}",
+            "Conv_Fee": "${:,.2f}",
         }
     ),
     use_container_width=True,
@@ -561,7 +563,6 @@ log_cols = [
     "OPEN_PRICE",
     "PRICE",
     "DETAILS",
-    "PL",
     "CONVERSION FEE",
     "FINANCING",
     "NET_PL",
@@ -579,8 +580,7 @@ renamed_log = df[log_cols].rename(
         "OPEN_PRICE": "Entry Price",
         "PRICE": "Exit Price",
         "DETAILS": "Exit Reason",
-        "PL": "Gross P&L",
-        "CONVERSION FEE": "Conv. Fee",
+        "CONVERSION FEE": "Conv. Fee (Incl.)",
         "NET_PL": "Net P&L",
         "CUMULATIVE_NET_PL": "Cum. Net P&L",
     }

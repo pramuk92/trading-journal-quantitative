@@ -61,27 +61,87 @@ def normalize_exit_reason(raw: str) -> str:
     return s or "OTHER"
 
 
+def _read_csv_flexible(uploaded_bytes: bytes) -> pd.DataFrame:
+    text = uploaded_bytes.decode("utf-8-sig", errors="replace")
+    lines = text.splitlines()
+
+    # Locate the header row if an export includes leading metadata/title lines.
+    header_idx = 0
+    header_tokens = ("time", "date", "instrument", "pair", "symbol", "pl", "p&l", "pnl", "profit")
+    for i, line in enumerate(lines[:15]):
+        low = line.lower()
+        if sum(tok in low for tok in header_tokens) >= 2 and ("," in line or ";" in line or "\t" in line):
+            header_idx = i
+            break
+
+    sliced = "\n".join(lines[header_idx:])
+    return pd.read_csv(io.StringIO(sliced), sep=None, engine="python")
+
+
 def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFrame:
-    df = pd.read_csv(io.BytesIO(uploaded_bytes))
-    cols = {c.lower().strip(): c for c in df.columns}
+    df = _read_csv_flexible(uploaded_bytes)
+    df.columns = [str(c).strip() for c in df.columns]
+    cols = {re.sub(r"[^a-z0-9]+", "_", c.lower()).strip("_"): c for c in df.columns}
 
     def pick(*candidates):
         for cand in candidates:
-            if cand in cols:
-                return cols[cand]
+            key = re.sub(r"[^a-z0-9]+", "_", cand.lower()).strip("_")
+            if key in cols:
+                return cols[key]
+        for cand in candidates:
+            key = re.sub(r"[^a-z0-9]+", "_", cand.lower()).strip("_")
+            for k, orig in cols.items():
+                if key in k:
+                    return orig
         return None
 
-    c_time = pick("time", "timestamp", "close_time", "transaction_time", "date")
-    c_inst = pick("instrument", "pair", "symbol")
-    c_units = pick("units", "size", "quantity")
-    c_pl = pick("pl", "realized_pl", "net_pnl", "pnl", "profit_loss")
-    c_fee = pick("financing", "commission", "conv_fee", "conversion_fee", "account_transfer")
-    c_reason = pick("reason", "exit_reason", "type")
+    c_time = pick(
+        "time",
+        "timestamp",
+        "close_time",
+        "transaction_time",
+        "transaction_date",
+        "date",
+        "date_utc",
+        "close_date",
+        "entry_time",
+        "open_time",
+    )
+    c_inst = pick("instrument", "pair", "symbol", "currency_pair", "market", "contract")
+    c_units = pick("units", "size", "quantity", "volume", "amount")
+    c_pl = pick(
+        "net_pnl",
+        "net_p_l",
+        "realized_pl",
+        "realized_p_l",
+        "realized_pnl",
+        "profit_loss",
+        "profit_and_loss",
+        "pl",
+        "p_l",
+        "pnl",
+    )
+    c_fee = pick(
+        "financing",
+        "commission",
+        "conv_fee",
+        "conversion_fee",
+        "swap",
+        "fees",
+        "fee",
+        "account_transfer",
+    )
+    c_reason = pick("reason", "exit_reason", "type", "close_reason", "action")
 
-    if not c_time or not c_inst or not c_pl:
+    missing = [
+        name
+        for name, col in [("time/date", c_time), ("instrument/pair", c_inst), ("pl/net_pnl", c_pl)]
+        if not col
+    ]
+    if missing:
         raise ValueError(
-            "CSV must include time, instrument/pair, and pl/net_pnl columns. "
-            f"Found: {list(df.columns)}"
+            f"Missing required column(s): {', '.join(missing)}. "
+            f"Detected columns: {list(df.columns)}"
         )
 
     out = pd.DataFrame()
@@ -91,16 +151,22 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
     out["direction"] = np.where(out["units"] >= 0, "Buy", "Sell")
     out["abs_units"] = out["units"].abs()
 
-    gross_pl = pd.to_numeric(df[c_pl], errors="coerce")
-    conv_fee = pd.to_numeric(df[c_fee], errors="coerce").fillna(0.0) if c_fee else 0.0
+    gross_pl = pd.to_numeric(
+        df[c_pl].astype(str).str.replace(r"[$,]", "", regex=True),
+        errors="coerce",
+    )
+    conv_fee = (
+        pd.to_numeric(
+            df[c_fee].astype(str).str.replace(r"[$,]", "", regex=True),
+            errors="coerce",
+        ).fillna(0.0)
+        if c_fee
+        else 0.0
+    )
 
-    # Keep net_pnl distinct so zero-commission trades never double-subtract fees.
-    if "net_pnl" in cols or "net p&l" in cols:
-        out["conv_fee"] = conv_fee
-        out["net_pnl"] = gross_pl
-    else:
-        out["conv_fee"] = conv_fee
-        out["net_pnl"] = gross_pl + conv_fee
+    pl_key = re.sub(r"[^a-z0-9]+", "_", c_pl.lower()).strip("_")
+    out["conv_fee"] = conv_fee
+    out["net_pnl"] = gross_pl if "net" in pl_key else (gross_pl + conv_fee)
 
     if c_reason:
         out["exit_reason"] = df[c_reason].apply(normalize_exit_reason)
@@ -112,6 +178,9 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
         )
 
     out = out.dropna(subset=["close_time", "net_pnl"]).sort_values("close_time").reset_index(drop=True)
+    if out.empty:
+        raise ValueError("CSV parsed, but 0 valid rows remained after timestamp/P&L conversion.")
+
     out["trade_num"] = np.arange(1, len(out) + 1)
     out["cum_pnl"] = out["net_pnl"].cumsum()
     out["balance"] = starting_balance + out["cum_pnl"]
@@ -124,7 +193,7 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
     is_bracket = out["exit_reason"].isin(["TAKE_PROFIT", "STOP_LOSS"])
     out["bracket_drag"] = np.where(is_bracket, out["net_pnl"].abs() - 10.0, np.nan)
 
-    c_open = pick("open_time", "entry_time")
+    c_open = pick("open_time", "entry_time", "open_date")
     if c_open:
         open_dt = pd.to_datetime(df[c_open], utc=True, errors="coerce").reindex(out.index)
         hold_hours = (out["close_time"] - open_dt).dt.total_seconds() / 3600.0
@@ -425,10 +494,14 @@ if not uploaded:
     st.info("Upload your transactions CSV to compute basket analytics and export a ledger-free PDF.")
     st.stop()
 
-df = parse_oanda_csv(uploaded.getvalue(), starting_balance)
+try:
+    df = parse_oanda_csv(uploaded.getvalue(), starting_balance)
+except ValueError as exc:
+    st.error(str(exc))
+    st.stop()
+
 table_df = df[df["basket"] == "Revised 7"].copy() if filter_revised else df.copy()
 
-# Always compute headline KPIs, charts, and PDF from the full account so balance stays reconciled.
 metrics = compute_metrics(df, starting_balance)
 c1, c2, c3, c4, c5, c6 = st.columns(6)
 c1.metric("Net P&L", f"${metrics['net_pnl']:.2f}")

@@ -48,7 +48,7 @@ def normalize_pair(raw: str) -> str:
     return s
 
 
-def normalize_exit_reason(raw: str) -> str:
+def normalize_exit_reason(raw: str, net_pnl: float = 0.0) -> str:
     s = re.sub(r"[^A-Z]+", "_", str(raw).upper()).strip("_")
     if "TAKE_PROFIT" in s:
         return "TAKE_PROFIT"
@@ -58,14 +58,20 @@ def normalize_exit_reason(raw: str) -> str:
         return "CLOSEOUT"
     if "MANUAL" in s:
         return "MANUAL_CLOSE"
-    return s or "OTHER"
+    # Never let generic transaction types like ORDER_FILL mask exit mechanics.
+    if s in {"", "NAN", "NONE", "ORDER_FILL", "MARKET_ORDER", "TRADE"}:
+        if net_pnl >= 9.5:
+            return "TAKE_PROFIT"
+        if net_pnl <= -9.5:
+            return "STOP_LOSS"
+        return "MANUAL_CLOSE"
+    return s
 
 
 def _read_csv_flexible(uploaded_bytes: bytes) -> pd.DataFrame:
     text = uploaded_bytes.decode("utf-8-sig", errors="replace")
     lines = text.splitlines()
 
-    # Locate the header row if an export includes leading metadata/title lines.
     header_idx = 0
     header_tokens = ("time", "date", "instrument", "pair", "symbol", "pl", "p&l", "pnl", "profit")
     for i, line in enumerate(lines[:15]):
@@ -78,7 +84,21 @@ def _read_csv_flexible(uploaded_bytes: bytes) -> pd.DataFrame:
     return pd.read_csv(io.StringIO(sliced), sep=None, engine="python")
 
 
-def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFrame:
+def _clean_num(series: pd.Series) -> pd.Series:
+    cleaned = (
+        series.astype(str)
+        .str.replace(r"[$,\s]", "", regex=True)
+        .str.replace(r"^\((.*)\)$", r"-\1", regex=True)
+    )
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def parse_oanda_csv(
+    uploaded_bytes: bytes,
+    starting_balance: float,
+    drop_zero_pl: bool = True,
+    dedupe_trades: bool = True,
+) -> Tuple[pd.DataFrame, dict]:
     df = _read_csv_flexible(uploaded_bytes)
     df.columns = [str(c).strip() for c in df.columns]
     cols = {re.sub(r"[^a-z0-9]+", "_", c.lower()).strip("_"): c for c in df.columns}
@@ -96,42 +116,23 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
         return None
 
     c_time = pick(
-        "time",
-        "timestamp",
-        "close_time",
-        "transaction_time",
-        "transaction_date",
-        "date",
-        "date_utc",
-        "close_date",
-        "entry_time",
-        "open_time",
+        "close_time", "time", "timestamp", "transaction_time", "transaction_date",
+        "date", "date_utc", "close_date",
     )
     c_inst = pick("instrument", "pair", "symbol", "currency_pair", "market", "contract")
     c_units = pick("units", "size", "quantity", "volume", "amount")
+    c_dir = pick("direction", "side", "dir")
     c_pl = pick(
-        "net_pnl",
-        "net_p_l",
-        "realized_pl",
-        "realized_p_l",
-        "realized_pnl",
-        "profit_loss",
-        "profit_and_loss",
-        "pl",
-        "p_l",
-        "pnl",
+        "net_pnl", "net_p_l", "realized_pl", "realized_p_l", "realized_pnl",
+        "profit_loss", "profit_and_loss", "pl", "p_l", "pnl",
     )
     c_fee = pick(
-        "financing",
-        "commission",
-        "conv_fee",
-        "conversion_fee",
-        "swap",
-        "fees",
-        "fee",
-        "account_transfer",
+        "conv_fee", "conversion_fee", "financing", "commission",
+        "swap", "fees", "fee", "account_transfer",
     )
-    c_reason = pick("reason", "exit_reason", "type", "close_reason", "action")
+    c_reason = pick("exit_reason", "reason", "close_reason")
+    c_tx_type = pick("type", "tx_type", "transaction_type")
+    c_trade_id = pick("trade_id", "ticket", "closing_trade_id", "id", "transaction_id")
 
     missing = [
         name
@@ -144,42 +145,53 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
             f"Detected columns: {list(df.columns)}"
         )
 
+    raw_rows = len(df)
     out = pd.DataFrame()
     out["close_time"] = pd.to_datetime(df[c_time], utc=True, errors="coerce")
     out["pair"] = df[c_inst].apply(normalize_pair)
-    out["units"] = pd.to_numeric(df[c_units], errors="coerce").fillna(0.0) if c_units else 0.0
-    out["direction"] = np.where(out["units"] >= 0, "Buy", "Sell")
-    out["abs_units"] = out["units"].abs()
+    out["raw_units"] = _clean_num(df[c_units]).fillna(0.0) if c_units else 0.0
+    out["abs_units"] = out["raw_units"].abs()
 
-    gross_pl = pd.to_numeric(
-        df[c_pl].astype(str).str.replace(r"[$,]", "", regex=True),
-        errors="coerce",
-    )
-    conv_fee = (
-        pd.to_numeric(
-            df[c_fee].astype(str).str.replace(r"[$,]", "", regex=True),
-            errors="coerce",
-        ).fillna(0.0)
-        if c_fee
-        else 0.0
-    )
+    if c_dir:
+        d_norm = df[c_dir].astype(str).str.strip().str.lower()
+        out["direction"] = np.where(d_norm.str.startswith("s"), "Sell", "Buy")
+    else:
+        out["direction"] = np.where(out["raw_units"] < 0, "Sell", "Buy")
 
+    gross_pl = _clean_num(df[c_pl])
+    conv_fee = _clean_num(df[c_fee]).fillna(0.0) if c_fee else pd.Series(0.0, index=df.index)
     pl_key = re.sub(r"[^a-z0-9]+", "_", c_pl.lower()).strip("_")
     out["conv_fee"] = conv_fee
     out["net_pnl"] = gross_pl if "net" in pl_key else (gross_pl + conv_fee)
 
-    if c_reason:
-        out["exit_reason"] = df[c_reason].apply(normalize_exit_reason)
-    else:
-        out["exit_reason"] = np.where(
-            out["net_pnl"] >= 9.5,
-            "TAKE_PROFIT",
-            np.where(out["net_pnl"] <= -9.5, "STOP_LOSS", "MANUAL_CLOSE"),
-        )
+    out["tx_type"] = df[c_tx_type].astype(str).str.strip() if c_tx_type else ""
+    reason_src = df[c_reason] if c_reason else pd.Series("", index=df.index)
+    out["exit_reason"] = [
+        normalize_exit_reason(r, pnl) for r, pnl in zip(reason_src, out["net_pnl"].fillna(0.0))
+    ]
+    out["trade_id"] = df[c_trade_id].astype(str).str.strip() if c_trade_id else ""
 
-    out = out.dropna(subset=["close_time", "net_pnl"]).sort_values("close_time").reset_index(drop=True)
+    out = out.dropna(subset=["close_time", "net_pnl"]).copy()
+
+    # Filter out non-closing / zero-P&L rows that double-count OANDA exports.
+    zero_dropped = 0
+    if drop_zero_pl:
+        keep_mask = out["net_pnl"].abs() > 1e-9
+        zero_dropped = int((~keep_mask).sum())
+        out = out[keep_mask].copy()
+
+    deduped_dropped = 0
+    if dedupe_trades and c_trade_id:
+        valid_ids = out["trade_id"].isin({"", "nan", "None"})
+        before = len(out)
+        with_id = out[~valid_ids].drop_duplicates(subset=["trade_id", "pair", "close_time"], keep="last")
+        without_id = out[valid_ids]
+        out = pd.concat([with_id, without_id], ignore_index=True)
+        deduped_dropped = before - len(out)
+
+    out = out.sort_values("close_time").reset_index(drop=True)
     if out.empty:
-        raise ValueError("CSV parsed, but 0 valid rows remained after timestamp/P&L conversion.")
+        raise ValueError("0 realized closing rows remained after filtering zero-P&L/duplicate entries.")
 
     out["trade_num"] = np.arange(1, len(out) + 1)
     out["cum_pnl"] = out["net_pnl"].cumsum()
@@ -205,7 +217,23 @@ def parse_oanda_csv(uploaded_bytes: bytes, starting_balance: float) -> pd.DataFr
     else:
         out["hold_bucket"] = "N/A (no open_time)"
 
-    return out
+    meta = {
+        "raw_rows": raw_rows,
+        "zero_dropped": zero_dropped,
+        "deduped_dropped": deduped_dropped,
+        "final_trades": len(out),
+        "mapped_cols": {
+            "time": c_time,
+            "pair": c_inst,
+            "units": c_units,
+            "direction": c_dir,
+            "pl": c_pl,
+            "fee": c_fee,
+            "reason": c_reason,
+            "trade_id": c_trade_id,
+        },
+    }
+    return out, meta
 
 
 def compute_metrics(df: pd.DataFrame, starting_balance: float) -> dict:
@@ -284,8 +312,8 @@ def make_charts(df: pd.DataFrame) -> Tuple[bytes, bytes, bytes]:
     axes[0].tick_params(axis="x", rotation=20, labelsize=8)
     axes[0].grid(axis="y", alpha=0.25)
 
-    d = df.groupby("direction")["net_pnl"].mean()
-    axes[1].bar(d.index, d.values, color=["#059669", "#d97706"])
+    d = df.groupby("direction")["net_pnl"].mean().reindex(["Buy", "Sell"]).dropna()
+    axes[1].bar(d.index, d.values, color=["#059669", "#d97706"][: len(d)])
     axes[1].set_title("Avg P&L by Direction ($)")
     axes[1].grid(axis="y", alpha=0.25)
     fig.tight_layout()
@@ -486,6 +514,8 @@ if not FPDF_AVAILABLE:
 
 with st.sidebar:
     starting_balance = st.number_input("Starting Balance (USD)", value=5000.0, step=100.0)
+    drop_zero_pl = st.checkbox("Drop zero-P&L / non-closing rows", value=True)
+    dedupe_trades = st.checkbox("Deduplicate by trade/ticket ID", value=True)
     filter_revised = st.checkbox("Table view: Revised 7 only (KPIs/PDF stay full account)", value=False)
     n_sims = st.slider("Bootstrap batch runs", 200, 3000, 1000, step=200)
 
@@ -495,10 +525,22 @@ if not uploaded:
     st.stop()
 
 try:
-    df = parse_oanda_csv(uploaded.getvalue(), starting_balance)
+    df, meta = parse_oanda_csv(
+        uploaded.getvalue(),
+        starting_balance,
+        drop_zero_pl=drop_zero_pl,
+        dedupe_trades=dedupe_trades,
+    )
 except ValueError as exc:
     st.error(str(exc))
     st.stop()
+
+with st.expander("Parser Audit (Row Deduplication & Column Mapping)"):
+    st.write(
+        f"Raw rows: **{meta['raw_rows']}** | Zero-P&L dropped: **{meta['zero_dropped']}** | "
+        f"Duplicates dropped: **{meta['deduped_dropped']}** | Final closed trades: **{meta['final_trades']}**"
+    )
+    st.json(meta["mapped_cols"])
 
 table_df = df[df["basket"] == "Revised 7"].copy() if filter_revised else df.copy()
 

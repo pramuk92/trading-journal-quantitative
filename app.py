@@ -97,7 +97,7 @@ def parse_oanda_csv(
     uploaded_bytes: bytes,
     starting_balance: float,
     drop_zero_pl: bool = True,
-    dedupe_trades: bool = True,
+    dedupe_trades: bool = False,
 ) -> Tuple[pd.DataFrame, dict]:
     df = _read_csv_flexible(uploaded_bytes)
     df.columns = [str(c).strip() for c in df.columns]
@@ -160,9 +160,9 @@ def parse_oanda_csv(
 
     gross_pl = _clean_num(df[c_pl])
     conv_fee = _clean_num(df[c_fee]).fillna(0.0) if c_fee else pd.Series(0.0, index=df.index)
-    pl_key = re.sub(r"[^a-z0-9]+", "_", c_pl.lower()).strip("_")
     out["conv_fee"] = conv_fee
-    out["net_pnl"] = gross_pl if "net" in pl_key else (gross_pl + conv_fee)
+    # OANDA realized P&L exports already reflect financing/fees; do not double-subtract.
+    out["net_pnl"] = gross_pl
 
     out["tx_type"] = df[c_tx_type].astype(str).str.strip() if c_tx_type else ""
     reason_src = df[c_reason] if c_reason else pd.Series("", index=df.index)
@@ -173,7 +173,6 @@ def parse_oanda_csv(
 
     out = out.dropna(subset=["close_time", "net_pnl"]).copy()
 
-    # Filter out non-closing / zero-P&L rows that double-count OANDA exports.
     zero_dropped = 0
     if drop_zero_pl:
         keep_mask = out["net_pnl"].abs() > 1e-9
@@ -184,7 +183,9 @@ def parse_oanda_csv(
     if dedupe_trades and c_trade_id:
         valid_ids = out["trade_id"].isin({"", "nan", "None"})
         before = len(out)
-        with_id = out[~valid_ids].drop_duplicates(subset=["trade_id", "pair", "close_time"], keep="last")
+        with_id = out[~valid_ids].drop_duplicates(
+            subset=["trade_id", "pair", "close_time", "net_pnl"], keep="last"
+        )
         without_id = out[valid_ids]
         out = pd.concat([with_id, without_id], ignore_index=True)
         deduped_dropped = before - len(out)
@@ -515,7 +516,7 @@ if not FPDF_AVAILABLE:
 with st.sidebar:
     starting_balance = st.number_input("Starting Balance (USD)", value=5000.0, step=100.0)
     drop_zero_pl = st.checkbox("Drop zero-P&L / non-closing rows", value=True)
-    dedupe_trades = st.checkbox("Deduplicate by trade/ticket ID", value=True)
+    dedupe_trades = st.checkbox("Deduplicate by trade/ticket ID + P&L", value=False)
     filter_revised = st.checkbox("Table view: Revised 7 only (KPIs/PDF stay full account)", value=False)
     n_sims = st.slider("Bootstrap batch runs", 200, 3000, 1000, step=200)
 
